@@ -26,6 +26,12 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -262,7 +268,31 @@ Spacer(Modifier.height(6.dp))
 val metaLine = if (fullDate.isNotEmpty()) "${art.feedTitle}  |  $fullDate" else art.feedTitle
 Text(metaLine, fontSize = 12.sp, color = TextMuted, fontFamily = FontFamily.Monospace)
 HorizontalDivider(Modifier.padding(vertical = 12.dp), color = AmoledDivider)
-Text(readerText, fontSize = 15.sp, lineHeight = 23.sp, color = TextPrimary)
+val annotatedReader = remember(readerText) {
+                    buildAnnotatedString {
+                        val urlRegex = Regex("https?://[^\\s)\\]]+")
+                        var lastIdx = 0
+                        for (match in urlRegex.findAll(readerText)) {
+                            append(readerText.substring(lastIdx, match.range.first))
+                            val url = match.value
+                            withLink(
+                                LinkAnnotation.Url(
+                                    url = url,
+                                    styles = TextLinkStyles(
+                                        style = SpanStyle(color = AccentPink, textDecoration = TextDecoration.Underline)
+                                    )
+                                )
+                            ) {
+                                append(url)
+                            }
+                            lastIdx = match.range.last + 1
+                        }
+                        if (lastIdx < readerText.length) {
+                            append(readerText.substring(lastIdx))
+                        }
+                    }
+                }
+                Text(annotatedReader, fontSize = 15.sp, lineHeight = 23.sp, color = TextPrimary)
 Spacer(Modifier.height(24.dp))
 }
 }

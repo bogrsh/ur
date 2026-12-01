@@ -245,7 +245,14 @@ class UrStorage(context: Context) {
                         } else if (insideItem) {
                             when (tag) {
                                 "title" -> title = parser.nextText().trim()
-                                "link" -> link = parser.getAttributeValue(null, "href") ?: parser.nextText().trim()
+                                "link" -> {
+                                    val href = parser.getAttributeValue(null, "href")
+                                    val txt = parser.nextText().trim()
+                                    val candidate = href ?: txt
+                                    if (candidate.isNotEmpty() && (link.isEmpty() || parser.getAttributeValue(null, "rel") == "alternate")) {
+                                        link = candidate
+                                    }
+                                }
                                 "pubdate", "published", "updated" -> pubDate = parser.nextText().trim()
                             }
                         } else if (tag == "title" && feedTitle.isEmpty()) {
@@ -269,7 +276,14 @@ class UrStorage(context: Context) {
 
     private fun parseDate(raw: String): Long {
         if (raw.isEmpty()) return 0L
-        val formats = listOf("EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss z", "yyyy-MM-dd'T'HH:mm:ssXXX", "yyyy-MM-dd'T'HH:mm:ss'Z'")
+        val formats = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss Z",
+            "EEE, dd MMM yyyy HH:mm:ss z",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd HH:mm:ss"
+        )
         for (fmt in formats) {
             runCatching { return (SimpleDateFormat(fmt, Locale.ENGLISH).parse(raw)?.time ?: 0L) / 1000L }
         }
@@ -284,7 +298,17 @@ class UrStorage(context: Context) {
                 decodeBytes(bytes)
             }
             val parsed = Readability4J(url, html).parse()
-            parsed.textContent?.trim()?.replace(Regex("\n{3,}"), "\n\n") ?: ""
+            val rawHtml = parsed.content ?: return@withContext parsed.textContent?.trim() ?: ""
+            val withLinks = Regex("<a\\s+[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .replace(rawHtml) { m ->
+                    val href = m.groupValues[1].trim()
+                    val label = m.groupValues[2].replace(Regex("<[^>]+>"), "").trim()
+                    if (href.startsWith("http") && label.isNotEmpty() && label != href) "$label ($href)" else label
+                }
+            android.text.Html.fromHtml(withLinks, android.text.Html.FROM_HTML_MODE_COMPACT)
+                .toString()
+                .replace(Regex("\n{3,}"), "\n\n")
+                .trim()
         }.getOrDefault("Failed to load article text.")
     }
 }
