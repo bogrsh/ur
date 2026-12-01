@@ -43,28 +43,20 @@
 
 #### Установка
 
-bash
-
+```bash
 go build -o ur .
 sudo mv ur /usr/local/bin/
+```
 
-Use code with caution.
+Пример конфигурации `~/.config/ur/config.json`
 
-Copy code text to clipboard.
-
-Пример конфигурации ~/.config/ur/config.json: 
-
-json
-
+```json
 {
   "webdav_url": "https://webdav.example.com",
   "webdav_user": "user",
   "webdav_pass": "password"
 }
-
-Use code with caution.
-
-Copy code text to clipboard.
+```
 
 #### Горячие клавиши (поддерживают английскую и русскую раскладки)
 
@@ -111,7 +103,7 @@ Copy code text to clipboard.
 
 #### Сборка APK из командной строки
 
-Если в ~/.config/ur/ur-release.jks присутствует ваш ключ подписи, Gradle автоматически подпишет им сборку: 
+Если в `~/.config/ur/ur-release.jks` присутствует ваш ключ подписи, Gradle автоматически подпишет им сборку: 
 
 ```bash
 cd android
