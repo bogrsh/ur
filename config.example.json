@@ -1,0 +1,5 @@
+{
+  "webdav_url": "https://example.com",
+  "webdav_user": "user",
+  "webdav_pass": "password"
+}

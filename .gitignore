@@ -1,0 +1,33 @@
+# Go binaries & temp files
+/ur
+*.exe
+*.test
+*.out
+*.tmp
+ur_codebase.txt
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+
+# Personal data & local state
+config.json
+fav.json
+read.json
+subs.txt
+subs.md
+cache.json
