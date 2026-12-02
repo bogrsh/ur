@@ -10,6 +10,20 @@
 
 Минималистичный кроссплатформенный RSS-ридер без серверного бэкенда, баз данных, аккаунтов и подписок. Состоит из терминального клиента на **Go (Bubble Tea)** и нативного приложения для **Android (Kotlin + Jetpack Compose)**, синхронизирующихся через любой WebDAV-сервер. 
 
+## Скриншоты
+
+### Linux / WSL CLI
+
+| Feed (`New`) | Reader Mode |
+| :---: | :---: |
+| ![CLI Feed](https://github.com/user-attachments/assets/614d7274-6e7d-49b2-95fd-e37d31d8f49a) | ![CLI Reader](https://github.com/user-attachments/assets/26cfdf08-2304-40d6-9128-087b96fad44f) |
+
+### Android
+
+| Reader Mode |
+| :---: |
+| <img width="300" alt="Android Reader Mode" src="https://github.com/user-attachments/assets/5bc1bf60-f678-4fae-8478-3096fab47ec1" /> |
+
 #### Философия и суть проекта
 
 Символ проекта — **Уруз (ᚢ)**, древнескандинавская руна дикого быка. Она означает чистую силу, выносливость и прямое действие. Для **UR** это не просто отсылка к названию, а архитектурный принцип: 
