@@ -2,7 +2,10 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -12,23 +15,24 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
-	readability "github.com/go-shiori/go-readability"
+	"github.com/go-shiori/go-readability"
 	"github.com/mmcdole/gofeed"
 	"golang.org/x/text/encoding/charmap"
 )
 
 const (
 	maxBodyBytes    = 5 * 1024 * 1024
-	maxConcurrency  = 15
+	maxConcurrency  = 20
 	userAgentString = "Mozilla/5.0 (X11; Linux x86_64) UR-RSS-Reader/1.0"
 )
 
 var sharedHTTPClient = &http.Client{
-	Timeout: 15 * time.Second,
+	Timeout: 12 * time.Second,
 	Transport: &http.Transport{
-		MaxIdleConns:        30,
-		MaxIdleConnsPerHost: 5,
+		MaxIdleConns:        50,
+		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     30 * time.Second,
 	},
 }
@@ -50,6 +54,11 @@ type FeedSource struct {
 	Order      int
 }
 
+type FeedMeta struct {
+	ETag         string `json:"etag"`
+	LastModified string `json:"last_modified"`
+}
+
 func configPath(name string) string {
 	home, _ := os.UserHomeDir()
 	dir := filepath.Join(home, ".config", "ur")
@@ -69,14 +78,17 @@ func SaveJSON(filename string, data any) {
 	if err != nil {
 		return
 	}
-	tmp := filename + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", filename, os.Getpid())
 	if err := os.WriteFile(tmp, bytes, 0644); err == nil {
 		_ = os.Rename(tmp, filename)
 	}
 }
 
 func decodeBytesToUTF8(raw []byte) string {
-	head := strings.ToLower(string(raw[:min(len(raw), 250)]))
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	head := strings.ToLower(string(raw[:min(len(raw), 300)]))
 	if strings.Contains(head, "koi8-r") {
 		if decoded, err := charmap.KOI8R.NewDecoder().Bytes(raw); err == nil {
 			s := string(decoded)
@@ -85,7 +97,7 @@ func decodeBytesToUTF8(raw []byte) string {
 			return s
 		}
 	}
-	if strings.Contains(head, "windows-1251") {
+	if strings.Contains(head, "windows-1251") || strings.Contains(head, "cp1251") {
 		if decoded, err := charmap.Windows1251.NewDecoder().Bytes(raw); err == nil {
 			s := string(decoded)
 			s = strings.Replace(s, "encoding=\"windows-1251\"", "encoding=\"utf-8\"", 1)
@@ -95,6 +107,7 @@ func decodeBytesToUTF8(raw []byte) string {
 	}
 	return string(raw)
 }
+
 func ParseSubsMarkdown(filename string) ([]FeedSource, error) {
 	file, err := os.Open(filename)
 	if err != nil {
@@ -123,9 +136,9 @@ func ParseSubsMarkdown(filename string) ([]FeedSource, error) {
 		line = strings.TrimSpace(line)
 
 		var rawURL, customName string
-		if idx := strings.Index(line, "#"); idx != -1 {
+		if idx := strings.Index(line, " #"); idx != -1 {
 			rawURL = strings.TrimSpace(line[:idx])
-			customName = strings.TrimSpace(line[idx+1:])
+			customName = strings.TrimSpace(line[idx+2:])
 		} else {
 			rawURL = line
 		}
@@ -149,6 +162,16 @@ func LoadFeeds(filename string) ([]Article, error) {
 		return nil, err
 	}
 
+	var oldCached []Article
+	LoadJSON(configPath("cache.json"), &oldCached)
+	oldByFeed := make(map[string][]Article)
+	for _, a := range oldCached {
+		oldByFeed[a.FeedTitle] = append(oldByFeed[a.FeedTitle], a)
+	}
+
+	metaMap := make(map[string]FeedMeta)
+	LoadJSON(configPath("feed_meta.json"), &metaMap)
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var articles []Article
@@ -166,11 +189,41 @@ func LoadFeeds(filename string) ([]Article, error) {
 				return
 			}
 			req.Header.Set("User-Agent", userAgentString)
+
+			mu.Lock()
+			meta := metaMap[s.URL]
+			mu.Unlock()
+
+			if meta.ETag != "" {
+				req.Header.Set("If-None-Match", meta.ETag)
+			}
+			if meta.LastModified != "" {
+				req.Header.Set("If-Modified-Since", meta.LastModified)
+			}
+
 			resp, err := sharedHTTPClient.Do(req)
 			if err != nil {
 				return
 			}
 			defer resp.Body.Close()
+
+			if resp.StatusCode == http.StatusNotModified && s.CustomName != "" {
+				mu.Lock()
+				if cachedArts, ok := oldByFeed[s.CustomName]; ok {
+					for i := range cachedArts {
+						cachedArts[i].Category = s.Category
+						cachedArts[i].FeedOrder = s.Order
+					}
+					articles = append(articles, cachedArts...)
+					mu.Unlock()
+					return
+				}
+				mu.Unlock()
+			}
+
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return
+			}
 
 			rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 			if err != nil {
@@ -213,8 +266,12 @@ func LoadFeeds(filename string) ([]Article, error) {
 					FeedOrder: s.Order,
 				})
 			}
+
 			mu.Lock()
 			articles = append(articles, batch...)
+			if etag, lm := resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"); etag != "" || lm != "" {
+				metaMap[s.URL] = FeedMeta{ETag: etag, LastModified: lm}
+			}
 			mu.Unlock()
 		}(src)
 	}
@@ -231,10 +288,23 @@ func LoadFeeds(filename string) ([]Article, error) {
 	})
 
 	SaveJSON(configPath("cache.json"), articles)
+	SaveJSON(configPath("feed_meta.json"), metaMap)
 	return articles, nil
 }
 
+func articleCachePath(rawURL string) string {
+	sum := sha256.Sum256([]byte(rawURL))
+	dir := configPath("articles_cache")
+	_ = os.MkdirAll(dir, 0755)
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".txt")
+}
+
 func FetchArticleText(rawURL string) (string, error) {
+	cacheFile := articleCachePath(rawURL)
+	if cached, err := os.ReadFile(cacheFile); err == nil && len(cached) > 0 {
+		return string(cached), nil
+	}
+
 	req, err := http.NewRequest("GET", rawURL, nil)
 	if err != nil {
 		return "", err
@@ -246,6 +316,10 @@ func FetchArticleText(rawURL string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 
 	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
@@ -276,5 +350,9 @@ func FetchArticleText(rawURL string) (string, error) {
 			cleanLines = append(cleanLines, trimmed)
 		}
 	}
-	return strings.TrimSpace(strings.Join(cleanLines, "\n")), nil
+	result := strings.TrimSpace(strings.Join(cleanLines, "\n"))
+	if result != "" {
+		_ = os.WriteFile(cacheFile, []byte(result), 0644)
+	}
+	return result, nil
 }

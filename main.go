@@ -1,6 +1,7 @@
 package main
 
 import (
+	tea "github.com/charmbracelet/bubbletea"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,7 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -36,6 +36,10 @@ type articleLoadedMsg struct {
 	err  error
 }
 
+const autoRefreshInterval = 10 * time.Minute
+
+type autoTickMsg time.Time
+
 type quitAfterSyncMsg struct{}
 
 type FeedItem struct {
@@ -47,6 +51,7 @@ type FeedItem struct {
 type model struct {
 	cfg            Config
 	syncStatus     string
+	isSyncing      bool
 	quitting       bool
 	allArticles    []Article
 	favEntries     map[string]FavEntry
@@ -74,6 +79,7 @@ func formatShortDate(ts int64, hasTime bool) string {
 	}
 	t := time.Unix(ts, 0).Local()
 	now := time.Now()
+
 	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
 		return fmt.Sprintf("%-6s", t.Format("15:04"))
 	}
@@ -82,7 +88,6 @@ func formatShortDate(ts int64, hasTime bool) string {
 	}
 	return fmt.Sprintf("%-6s", t.Format("Jan 06"))
 }
-
 func truncateLine(s string, maxWidth int) string {
 	if maxWidth <= 3 {
 		return s
@@ -93,7 +98,6 @@ func truncateLine(s string, maxWidth int) string {
 	}
 	return string(runes[:maxWidth-1]) + "…"
 }
-
 func extractFeeds(articles []Article) []FeedItem {
 	feedMap := make(map[string]FeedItem)
 	for _, a := range articles {
@@ -116,7 +120,6 @@ func extractFeeds(articles []Article) []FeedItem {
 	})
 	return feeds
 }
-
 func backgroundRefresh(cfg Config) tea.Cmd {
 	return func() tea.Msg {
 		status := SyncWebDAV(cfg)
@@ -124,28 +127,23 @@ func backgroundRefresh(cfg Config) tea.Cmd {
 		return syncDoneMsg{status: status, articles: articles}
 	}
 }
-
-func reloadFeeds() tea.Cmd {
-	return func() tea.Msg {
-		articles, _ := LoadFeeds(configPath("subs.md"))
-		return syncDoneMsg{articles: articles}
-	}
+func scheduleAutoTick() tea.Cmd {
+	return tea.Tick(autoRefreshInterval, func(t time.Time) tea.Msg {
+		return autoTickMsg(t)
+	})
 }
-
 func fetchArticleCmd(link string) tea.Cmd {
 	return func() tea.Msg {
 		text, err := FetchArticleText(link)
 		return articleLoadedMsg{link: link, text: text, err: err}
 	}
 }
-
 func syncAndQuitCmd(cfg Config) tea.Cmd {
 	return func() tea.Msg {
 		SyncWebDAV(cfg)
 		return quitAfterSyncMsg{}
 	}
 }
-
 func (m *model) rebuildFavList() {
 	var list []Article
 	for _, entry := range m.favEntries {
@@ -158,25 +156,49 @@ func (m *model) rebuildFavList() {
 	})
 	m.favList = list
 }
-
-func (m *model) reloadFromDisk() {
+func (m *model) mergeFromDisk() {
+	if m.favEntries == nil {
+		m.favEntries = make(map[string]FavEntry)
+	}
 	favRaw, _ := os.ReadFile(configPath("fav.json"))
-	m.favEntries = parseFavMap(favRaw)
+	for link, dEntry := range parseFavMap(favRaw) {
+		if cur, exists := m.favEntries[link]; !exists || dEntry.UpdatedAt > cur.UpdatedAt {
+			m.favEntries[link] = dEntry
+		}
+	}
 	m.rebuildFavList()
-
+	if m.readEntries == nil {
+		m.readEntries = make(map[string]ReadEntry)
+	}
 	readRaw, _ := os.ReadFile(configPath("read.json"))
-	m.readEntries = parseReadMap(readRaw)
+	for link, dEntry := range parseReadMap(readRaw) {
+		if cur, exists := m.readEntries[link]; !exists || dEntry.UpdatedAt > cur.UpdatedAt {
+			m.readEntries[link] = dEntry
+		}
+	}
 }
-
+func (m *model) saveFavAsync() {
+	snapshot := make(map[string]FavEntry, len(m.favEntries))
+	for k, v := range m.favEntries {
+		snapshot[k] = v
+	}
+	go SaveJSON(configPath("fav.json"), snapshot)
+}
+func (m *model) saveReadAsync() {
+	snapshot := make(map[string]ReadEntry, len(m.readEntries))
+	for k, v := range m.readEntries {
+		snapshot[k] = v
+	}
+	go SaveJSON(configPath("read.json"), snapshot)
+}
 func initialModel() model {
 	cfg := LoadConfig()
-
 	var cached []Article
 	LoadJSON(configPath("cache.json"), &cached)
-
 	m := model{
 		cfg:         cfg,
 		syncStatus:  "Syncing...",
+		isSyncing:   true,
 		allArticles: cached,
 		feeds:       extractFeeds(cached),
 		width:       80,
@@ -184,25 +206,20 @@ func initialModel() model {
 		menus:       []string{"New", "Fav", "Sub", "Cfg"},
 		sessionRead: make(map[string]bool),
 	}
-	m.reloadFromDisk()
-	m.sessionRead = make(map[string]bool)
+	m.mergeFromDisk()
 	return m
 }
-
 func (m model) Init() tea.Cmd {
-	return backgroundRefresh(m.cfg)
+	return tea.Batch(backgroundRefresh(m.cfg), scheduleAutoTick())
 }
-
 func (m *model) isFav(link string) bool {
 	entry, ok := m.favEntries[link]
 	return ok && !entry.Deleted
 }
-
 func (m *model) isRead(link string) bool {
 	entry, ok := m.readEntries[link]
 	return ok && entry.Read
 }
-
 func (m *model) toggleFav(art Article) {
 	now := time.Now().Unix()
 	if m.isFav(art.Link) {
@@ -219,9 +236,8 @@ func (m *model) toggleFav(art Article) {
 		}
 	}
 	m.rebuildFavList()
-	SaveJSON(configPath("fav.json"), m.favEntries)
+	m.saveFavAsync()
 }
-
 func (m *model) markRead(link string) {
 	if m.isRead(link) {
 		return
@@ -230,9 +246,8 @@ func (m *model) markRead(link string) {
 		Read:      true,
 		UpdatedAt: time.Now().Unix(),
 	}
-	SaveJSON(configPath("read.json"), m.readEntries)
+	m.saveReadAsync()
 }
-
 func (m *model) markUnread(link string) {
 	if !m.isRead(link) {
 		return
@@ -241,9 +256,8 @@ func (m *model) markUnread(link string) {
 		Read:      false,
 		UpdatedAt: time.Now().Unix(),
 	}
-	SaveJSON(configPath("read.json"), m.readEntries)
+	m.saveReadAsync()
 }
-
 func (m model) visibleArticles() []Article {
 	switch m.menus[m.activeMenu] {
 	case "Fav":
@@ -271,14 +285,12 @@ func (m model) visibleArticles() []Article {
 		return nil
 	}
 }
-
 func (m model) listLen() int {
 	if m.menus[m.activeMenu] == "Sub" && m.selectedFeed == "" {
 		return len(m.feeds)
 	}
 	return len(m.visibleArticles())
 }
-
 func wrapText(text string, maxWidth int) []string {
 	if maxWidth <= 10 {
 		maxWidth = 76
@@ -294,7 +306,6 @@ func wrapText(text string, maxWidth int) []string {
 		words := strings.Fields(p)
 		line := ""
 		for _, w := range words {
-			// Разбиваем слишком длинные токены (например, URL), чтобы не рвать верстку
 			for len([]rune(w)) > maxWidth {
 				if line != "" {
 					result = append(result, line)
@@ -319,7 +330,6 @@ func wrapText(text string, maxWidth int) []string {
 	}
 	return result
 }
-
 func (m *model) openArticleAsync(art Article) tea.Cmd {
 	m.readingArticle = &art
 	m.rawArticleText = "Loading article..."
@@ -327,7 +337,6 @@ func (m *model) openArticleAsync(art Article) tea.Cmd {
 	m.readerOffset = 0
 	return fetchArticleCmd(art.Link)
 }
-
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -337,10 +346,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.readerLines = wrapText(m.rawArticleText, min(84, m.width-4))
 		}
 		return m, nil
-
 	case quitAfterSyncMsg:
 		return m, tea.Quit
-
 	case articleLoadedMsg:
 		if m.readingArticle != nil && m.readingArticle.Link == msg.link {
 			text := msg.text
@@ -352,8 +359,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.readerOffset = 0
 		}
 		return m, nil
+	case autoTickMsg:
+		if m.isSyncing {
+			return m, scheduleAutoTick()
+		}
+		m.isSyncing = true
+		m.syncStatus = "Auto-refreshing..."
+		return m, tea.Batch(backgroundRefresh(m.cfg), scheduleAutoTick())
 
 	case syncDoneMsg:
+		m.isSyncing = false
 		if msg.status != "" {
 			m.syncStatus = msg.status
 		}
@@ -361,13 +376,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.allArticles = msg.articles
 			m.feeds = extractFeeds(msg.articles)
 		}
-		m.reloadFromDisk()
+		m.mergeFromDisk()
 		m.sessionRead = make(map[string]bool)
 		if m.cursor >= m.listLen() {
 			m.cursor = max(0, m.listLen()-1)
 		}
 		return m, nil
-
 	case tea.KeyMsg:
 		if m.quitting {
 			if msg.String() == "ctrl+c" {
@@ -375,11 +389,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-
 		k := msg.String()
 		prevKey := m.lastKey
 		m.lastKey = k
-
 		if m.readingArticle != nil {
 			maxView := max(5, m.height-6)
 			maxOffset := max(0, len(m.readerLines)-maxView)
@@ -421,7 +433,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-
 		if m.confirmReadAll {
 			m.confirmReadAll = false
 			if k == "y" || k == "Y" || k == "н" || k == "Н" {
@@ -432,14 +443,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.sessionRead[art.Link] = true
 					}
 				}
-				SaveJSON(configPath("read.json"), m.readEntries)
+				m.saveReadAsync()
 				m.syncStatus = "Marked all as read"
 			} else {
 				m.syncStatus = "Cancelled"
 			}
 			return m, nil
 		}
-
 		total := m.listLen()
 		switch k {
 		case "ctrl+c":
@@ -453,18 +463,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			return m, tea.Quit
-		case "s", "ы":
-			m.cfg = LoadConfig()
-			m.syncStatus = "Syncing..."
-			return m, backgroundRefresh(m.cfg)
 		case "r", "к":
-			if m.menus[m.activeMenu] == "New" {
-				m.syncStatus = "Reloading feeds..."
-				return m, reloadFeeds()
+			if !m.isSyncing {
+				m.cfg = LoadConfig()
+				m.isSyncing = true
+				m.syncStatus = "Refreshing..."
+				return m, backgroundRefresh(m.cfg)
 			}
 		case "esc":
 			if m.menus[m.activeMenu] == "Sub" && m.selectedFeed != "" {
-
 				m.selectedFeed = ""
 				m.cursor = 0
 			}
@@ -606,6 +613,16 @@ func (m model) View() string {
 	currentMenu := m.menus[m.activeMenu]
 	availHeight := max(5, m.height-4)
 	maxLineW := max(20, m.width-2)
+	unreadByFeed := make(map[string]int)
+	totalByFeed := make(map[string]int)
+	unreadTotal := 0
+	for _, a := range m.allArticles {
+		totalByFeed[a.FeedTitle]++
+		if !m.isRead(a.Link) {
+			unreadByFeed[a.FeedTitle]++
+			unreadTotal++
+		}
+	}
 	if currentMenu == "Cfg" {
 		urlDisplay := m.cfg.WebDAVURL
 		if urlDisplay == "" {
@@ -629,8 +646,7 @@ func (m model) View() string {
 		contentLines = append(contentLines, "  f             toggle favorite")
 		contentLines = append(contentLines, "  d             mark as read")
 		contentLines = append(contentLines, "  u             mark as unread (in Sub / reader)")
-		contentLines = append(contentLines, "  r             reload feeds (in New)")
-		contentLines = append(contentLines, "  s             sync WebDAV now")
+		contentLines = append(contentLines, "  r             refresh feeds & sync (auto every 10m)")
 		contentLines = append(contentLines, "  q             quit & sync")
 	} else if currentMenu == "Sub" && m.selectedFeed == "" {
 		if len(m.feeds) == 0 {
@@ -654,17 +670,7 @@ func (m model) View() string {
 				if i == m.cursor {
 					cursor = cursorStyle.Render("> ")
 				}
-				unreadCount := 0
-				totalCount := 0
-				for _, a := range m.allArticles {
-					if a.FeedTitle == feed.Title {
-						totalCount++
-						if !m.isRead(a.Link) {
-							unreadCount++
-						}
-					}
-				}
-				counter := fmt.Sprintf("(%d/%d)", unreadCount, totalCount)
+				counter := fmt.Sprintf("(%d/%d)", unreadByFeed[feed.Title], totalByFeed[feed.Title])
 				subLines = append(subLines, fmt.Sprintf("%s%s %s", cursor, feed.Title, dimStyle.Render(counter)))
 			}
 			start := 0
@@ -733,12 +739,6 @@ func (m model) View() string {
 	for i := 0; i < padLines; i++ {
 		b.WriteString("\n")
 	}
-	unreadTotal := 0
-	for _, a := range m.allArticles {
-		if !m.isRead(a.Link) {
-			unreadTotal++
-		}
-	}
 	var tabs []string
 	for i, name := range m.menus {
 		label := name
@@ -751,7 +751,8 @@ func (m model) View() string {
 			tabs = append(tabs, inactiveTab.Render(label))
 		}
 	}
-	b.WriteString("  " + strings.Join(tabs, " ") + dimStyle.Render("   "+m.syncStatus))
+	statusStr := truncateLine(m.syncStatus, max(12, m.width-38))
+	b.WriteString("  " + strings.Join(tabs, " ") + dimStyle.Render("   "+statusStr))
 	return b.String()
 }
 func openBrowser(url string) {
