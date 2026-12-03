@@ -97,7 +97,7 @@ class UrStorage(context: Context) {
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
-        .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+        .retryOnConnectionFailure(true)
         .connectionPool(ConnectionPool(20, 30, TimeUnit.SECONDS))
         .build()
 
@@ -295,125 +295,191 @@ val timeStr = TIME_FMT.format(Instant.now().atZone(ZoneId.systemDefault()))
 }
 }
 suspend fun refreshFeeds(): List<Article> = withContext(Dispatchers.IO) {
-val subsFile = File(dir, "subs.md")
-if (!subsFile.exists()) {
-lastDebugMsg = "No subs.md"
-return@withContext emptyList()
-}
-val sources = parseSubsMarkdown(subsFile.readText())
-        if (lastDebugMsg.isEmpty()) lastDebugMsg = "Sources: ${sources.size}"
-val oldCachedByFeed = loadCache().groupBy { it.feedTitle }
-val metaMap = loadFeedMeta()
-val metaLock = Any()
-val sem = Semaphore(16)
-val all = sources.map { src ->
-async {
-sem.withPermit {
-fetchSingleFeed(src, oldCachedByFeed, metaMap, metaLock)
-}
-}
-}.awaitAll().flatten()
-val sorted = all.sortedWith(compareByDescending<Article> { it.timestamp }.thenBy { it.feedOrder })
-if (sorted.isNotEmpty()) saveCache(sorted)
-saveFeedMeta(metaMap)
-sorted
-}
-private fun parseSubsMarkdown(md: String): List<FeedSource> {
-val result = mutableListOf<FeedSource>()
-var cat = ""
-var order = 0
-for (rawLine in md.lines()) {
-val line = rawLine.trim()
-if (line.isEmpty()) continue
-if (line.startsWith("##")) {
-cat = line.trimStart('#').trim()
-continue
-}
-if (line.startsWith("#")) continue
-val clean = line.trimStart('-', '*', ' ').trim()
-val hashIdx = clean.indexOf("#")
-val url = if (hashIdx != -1) clean.substring(0, hashIdx).trim() else clean
-val name = if (hashIdx != -1) clean.substring(hashIdx + 1).trim() else ""
-if (url.startsWith("http://") || url.startsWith("https://")) {
-result.add(FeedSource(url, name, cat, order++))
-}
-}
-return result
-}
-private fun isValidUtf8(bytes: ByteArray): Boolean {
-return try {
-Charsets.UTF_8.newDecoder()
-.onMalformedInput(CodingErrorAction.REPORT)
-.onUnmappableCharacter(CodingErrorAction.REPORT)
-.decode(ByteBuffer.wrap(bytes))
-true
-} catch (_: Exception) {
-false
-}
-}
-private fun decodeBytes(bytes: ByteArray): String {
-if (isValidUtf8(bytes)) {
-return String(bytes, Charsets.UTF_8)
-}
-val head = String(bytes.take(300).toByteArray(), Charsets.ISO_8859_1).lowercase()
-val charset = when {
-head.contains("koi8-r") -> Charset.forName("KOI8-R")
-head.contains("windows-1251") || head.contains("cp1251") -> Charset.forName("Windows-1251")
-else -> Charsets.UTF_8
-}
-return String(bytes, charset)
-}
-private fun fetchSingleFeed(
-src: FeedSource,
-oldCachedByFeed: Map<String, List<Article>>,
-metaMap: MutableMap<String, FeedMeta>,
-metaLock: Any
-): List<Article> {
-val meta = synchronized(metaLock) { metaMap[src.url] }
-val reqBuilder = Request.Builder()
-.url(src.url)
-.header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0")
-.header("Accept", "application/rss+xml, application/xml, text/xml, /")
-if (meta != null) {
-if (meta.etag.isNotEmpty()) reqBuilder.header("If-None-Match", meta.etag)
-if (meta.lastModified.isNotEmpty()) reqBuilder.header("If-Modified-Since", meta.lastModified)
-}
-val xml = runCatching {
-feedClient.newCall(reqBuilder.build()).execute().use { resp ->
-if (resp.code == 304 && src.customName.isNotEmpty()) {
-val cached = oldCachedByFeed[src.customName]
-if (!cached.isNullOrEmpty()) {
-return cached.map { it.copy(category = src.category, feedOrder = src.order) }
-}
-}
-if (!resp.isSuccessful) return emptyList()
-val etag = resp.header("ETag") ?: ""
-val lm = resp.header("Last-Modified") ?: ""
-if (etag.isNotEmpty() || lm.isNotEmpty()) {
-synchronized(metaLock) { metaMap[src.url] = FeedMeta(etag, lm) }
-}
-val bytes = resp.body?.source()?.apply { request(5L * 1024 * 1024) }?.buffer?.readByteArray() ?: return emptyList()
-decodeBytes(bytes)
-}
-}.getOrNull() ?: return emptyList()
-return parseRssXml(xml, src)
-}
-private fun parseRssXml(xml: String, src: FeedSource): List<Article> {
+        val subsFile = File(dir, "subs.md")
+        if (!subsFile.exists()) {
+            lastDebugMsg = "No subs.md"
+            return@withContext emptyList()
+        }
+        val sources = parseSubsMarkdown(subsFile.readText())
+        val oldCachedByOrder = loadCache().groupBy { it.feedOrder }
+        val metaMap = loadFeedMeta()
+        val metaLock = Any()
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val sem = Semaphore(16)
+
+        val all = sources.map { src ->
+            async {
+                sem.withPermit {
+                    fetchSingleFeed(src, oldCachedByOrder, metaMap, metaLock, errors)
+                }
+            }
+        }.awaitAll().flatten()
+
+        lastDebugMsg = if (errors.isEmpty()) {
+            "OK (${sources.size} feeds)"
+        } else {
+            errors.joinToString(" | ")
+        }
+
+        val sorted = all.sortedWith(compareByDescending<Article> { it.timestamp }.thenBy { it.feedOrder })
+        if (sorted.isNotEmpty()) saveCache(sorted)
+        saveFeedMeta(metaMap)
+        sorted
+    }
+
+    private fun parseSubsMarkdown(md: String): List<FeedSource> {
+        val result = mutableListOf<FeedSource>()
+        var cat = ""
+        var order = 0
+        for (rawLine in md.lines()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("##")) {
+                cat = line.trimStart('#').trim()
+                continue
+            }
+            if (line.startsWith("#")) continue
+            val clean = line.trimStart('-', '*', ' ').trim()
+            val hashIdx = clean.indexOf("#")
+            val url = if (hashIdx != -1) clean.substring(0, hashIdx).trim() else clean
+            val name = if (hashIdx != -1) clean.substring(hashIdx + 1).trim() else ""
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                result.add(FeedSource(url, name, cat, order++))
+            }
+        }
+        return result
+    }
+
+    private fun isValidUtf8(bytes: ByteArray): Boolean {
+        return try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun decodeBytes(bytes: ByteArray): String {
+        if (isValidUtf8(bytes)) {
+            return String(bytes, Charsets.UTF_8)
+        }
+        val head = String(bytes.take(400).toByteArray(), Charsets.ISO_8859_1).lowercase()
+        val charset = when {
+            head.contains("koi8-r") -> Charset.forName("KOI8-R")
+            head.contains("windows-1251") || head.contains("cp1251") -> Charset.forName("Windows-1251")
+            else -> Charsets.UTF_8
+        }
+        return String(bytes, charset)
+            .replace(Regex("(?i)encoding\\s*=\\s*[\"'](koi8-r|windows-1251|cp1251)[\"']"), "encoding=\"utf-8\"")
+    }
+
+    private fun fetchSingleFeed(
+        src: FeedSource,
+        oldCachedByOrder: Map<Int, List<Article>>,
+        metaMap: MutableMap<String, FeedMeta>,
+        metaLock: Any,
+        errors: java.util.concurrent.ConcurrentLinkedQueue<String>
+    ): List<Article> {
+        val label = src.customName.ifEmpty { src.url.substringAfter("://").substringBefore("/") }
+        val meta = synchronized(metaLock) { metaMap[src.url] }
+        val reqBuilder = Request.Builder()
+            .url(src.url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+            .header("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+            .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+
+        if (meta != null) {
+            if (meta.etag.isNotEmpty()) reqBuilder.header("If-None-Match", meta.etag)
+            if (meta.lastModified.isNotEmpty()) reqBuilder.header("If-Modified-Since", meta.lastModified)
+        }
+
+        var newEtag = ""
+        var newLm = ""
+        val xml = runCatching {
+            feedClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 304) {
+                    val cached = oldCachedByOrder[src.order]
+                    if (!cached.isNullOrEmpty()) {
+                        return cached.map { it.copy(category = src.category, feedOrder = src.order) }
+                    }
+                    synchronized(metaLock) { metaMap.remove(src.url) }
+                    val retryReq = Request.Builder()
+                        .url(src.url)
+                        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                        .header("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+                        .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+                        .build()
+                    feedClient.newCall(retryReq).execute().use { retryResp ->
+                        if (!retryResp.isSuccessful) {
+                            errors.add("$label: HTTP ${retryResp.code}")
+                            return emptyList()
+                        }
+                        newEtag = retryResp.header("ETag") ?: ""
+                        newLm = retryResp.header("Last-Modified") ?: ""
+                        val bytes = retryResp.body?.bytes() ?: return emptyList()
+                        return@runCatching decodeBytes(bytes)
+                    }
+                }
+                if (!resp.isSuccessful) {
+                    errors.add("$label: HTTP ${resp.code}")
+                    return emptyList()
+                }
+                newEtag = resp.header("ETag") ?: ""
+                newLm = resp.header("Last-Modified") ?: ""
+                val bytes = resp.body?.bytes() ?: return emptyList()
+                decodeBytes(bytes)
+            }
+        }.onFailure { e ->
+            errors.add("$label: ${e.javaClass.simpleName}")
+        }.getOrNull() ?: return emptyList()
+
+        val parsed = parseRssXml(xml, src)
+        if (parsed.isNotEmpty() && (newEtag.isNotEmpty() || newLm.isNotEmpty())) {
+            synchronized(metaLock) { metaMap[src.url] = FeedMeta(newEtag, newLm) }
+        }
+        if (parsed.isEmpty()) {
+            val preview = xml.trim().take(60).replace("\n", " ")
+            errors.add("$label: 0 items ($preview)")
+        }
+        return parsed
+    }
+
+    private fun decodeHtmlEntities(raw: String): String {
+        if (!raw.contains("&")) return raw.trim()
+        return android.text.Html.fromHtml(raw, android.text.Html.FROM_HTML_MODE_COMPACT)
+            .toString()
+            .trim()
+    }
+
+    private fun parseRssXml(xml: String, src: FeedSource): List<Article> {
         val items = mutableListOf<Article>()
+        val sanitizedXml = xml.trim()
+            .replaceFirst("^\\uFEFF".toRegex(), "")
+            .replace("&nbsp;", " ")
+            .replace("&mdash;", "—")
+            .replace("&ndash;", "–")
+            .replace("&laquo;", "«")
+            .replace("&raquo;", "»")
+            .replace("&copy;", "©")
+
         runCatching {
-            val cleanXml = xml.trim().replaceFirst("^\\uFEFF".toRegex(), "")
             val factory = org.xmlpull.v1.XmlPullParserFactory.newInstance().apply {
                 isNamespaceAware = false
             }
             val parser = factory.newPullParser()
-            parser.setInput(StringReader(cleanXml))
+            parser.setInput(StringReader(sanitizedXml))
 
             var feedTitle = src.customName
             var insideEntry = false
+            var entryDepth = 0
             var currentTag = ""
             var title = ""
             var link = ""
             var guid = ""
+            var guidIsPermaLink = true
             var pubDate = ""
 
             var eventType = parser.eventType
@@ -421,13 +487,16 @@ private fun parseRssXml(xml: String, src: FeedSource): List<Article> {
                 when (eventType) {
                     org.xmlpull.v1.XmlPullParser.START_TAG -> {
                         val tag = parser.name?.lowercase() ?: ""
-                        if (tag == "item" || tag == "entry") {
+                        if (!insideEntry && (tag == "item" || tag == "entry")) {
                             insideEntry = true
+                            entryDepth = parser.depth
                             title = ""
                             link = ""
                             guid = ""
+                            guidIsPermaLink = true
                             pubDate = ""
-                        } else if (insideEntry) {
+                            currentTag = ""
+                        } else if (insideEntry && parser.depth == entryDepth + 1) {
                             currentTag = tag
                             if (tag == "link") {
                                 val href = parser.getAttributeValue(null, "href")?.trim() ?: ""
@@ -435,49 +504,73 @@ private fun parseRssXml(xml: String, src: FeedSource): List<Article> {
                                 if (href.isNotEmpty() && (rel.isEmpty() || rel == "alternate")) {
                                     link = href
                                 }
+                            } else if (tag == "guid") {
+                                val perma = parser.getAttributeValue(null, "isPermaLink")?.trim()?.lowercase()
+                                guidIsPermaLink = perma != "false"
                             }
-                        } else if (tag == "title" && feedTitle.isEmpty()) {
+                        } else if (!insideEntry && tag == "title" && feedTitle.isEmpty()) {
                             currentTag = "feed_title"
+                        } else {
+                            currentTag = ""
                         }
                     }
-                    org.xmlpull.v1.XmlPullParser.TEXT -> {
+                    org.xmlpull.v1.XmlPullParser.TEXT, org.xmlpull.v1.XmlPullParser.CDSECT -> {
                         val text = parser.text ?: ""
-                        if (insideEntry) {
+                        if (insideEntry && parser.depth == entryDepth + 1) {
                             when (currentTag) {
                                 "title" -> title += text
                                 "link" -> if (link.isEmpty()) link += text
                                 "guid", "id" -> guid += text
                                 "pubdate", "published", "updated", "dc:date" -> pubDate += text
                             }
-                        } else if (currentTag == "feed_title") {
+                        } else if (!insideEntry && currentTag == "feed_title") {
                             feedTitle += text
                         }
                     }
-                    org.xmlpull.v1.XmlPullParser.END_TAG -> {
-                        val tag = parser.name?.lowercase() ?: ""
-                        if (tag == "item" || tag == "entry") {
-                            val finalTitle = title.trim()
-                            val finalLink = link.trim().ifEmpty { guid.trim() }
-                            val resolvedFeedTitle = feedTitle.trim().ifEmpty { src.url }
-                            val ts = parseDate(pubDate.trim())
-                            if (finalTitle.isNotEmpty() && finalLink.isNotEmpty()) {
-                                items.add(Article(resolvedFeedTitle, src.category, finalTitle, finalLink, ts, ts > 0, src.order))
-                            }
-                            insideEntry = false
-                        }
-                        currentTag = ""
-                    }
-                }
-                eventType = parser.next()
-            }
-        }.onFailure { e ->
-            if (src.url.contains("lobster", ignoreCase = true)) {
-                lastDebugMsg = "Lobster parse err: ${e.message}"
-            }
-        }
-        return items
-    }
 
+org.xmlpull.v1.XmlPullParser.END_TAG -> {
+val tag = parser.name?.lowercase() ?: ""
+if (insideEntry && parser.depth == entryDepth && (tag == "item" || tag == "entry")) {
+val finalTitle = decodeHtmlEntities(title)
+val candidateGuid = if (guidIsPermaLink || guid.trim().startsWith("http")) guid.trim() else ""
+val finalLink = link.trim().ifEmpty { candidateGuid }
+val resolvedFeedTitle = decodeHtmlEntities(feedTitle).ifEmpty { src.url }
+val ts = parseDate(pubDate.trim())
+if (finalTitle.isNotEmpty() && finalLink.startsWith("http")) {
+items.add(Article(resolvedFeedTitle, src.category, finalTitle, finalLink, ts, ts > 0, src.order))
+}
+insideEntry = false
+}
+currentTag = ""
+}
+}
+eventType = parser.next()
+}
+}
+if (items.isEmpty()) {
+val rawFeedTitle = Regex("(?is)<title\b[^>]>(.?)").find(sanitizedXml)?.groupValues?.get(1)
+?.replace(Regex("<!\\[CDATA\\[(.*?)]]>"), "$1") ?: ""
+val feedTitle = src.customName.ifEmpty { decodeHtmlEntities(rawFeedTitle).ifEmpty { src.url } }
+val itemRegex = Regex("(?is)<(?:item|entry)\b[^>]>(.?)</(?:item|entry)>")
+for (m in itemRegex.findAll(sanitizedXml).take(15)) {
+val block = m.groupValues[1]
+val rawTitle = Regex("(?is)<title\b[^>]>(.?)").find(block)?.groupValues?.get(1) ?: ""
+val title = decodeHtmlEntities(rawTitle.replace(Regex("<!\\[CDATA\\[(.*?)]]>"), "$1"))
+                val hrefLink = Regex("""(?is)<link\b[^>]*href=["']([^"']+)["']""").find(block)?.groupValues?.get(1) ?: ""
+val textLink = Regex("(?is)<link\b[^>]>(.?)").find(block)?.groupValues?.get(1)
+?.replace(Regex("<!\\[CDATA\\[(.?)]]>"), "$1")?.trim() ?: ""
+val guidLink = Regex("(?is)<(?:guid|id)\b[^>]>(.?)</(?:guid|id)>").find(block)?.groupValues?.get(1)?.trim() ?: ""
+val link = hrefLink.ifEmpty { textLink }.ifEmpty { guidLink }.trim()
+val pubDate = Regex("(?is)<(?:pubDate|published|updated|dc:date)\b[^>]>(.?)</(?:pubDate|published|updated|dc:date)>")
+.find(block)?.groupValues?.get(1)?.trim() ?: ""
+val ts = parseDate(pubDate)
+if (title.isNotEmpty() && link.startsWith("http")) {
+items.add(Article(feedTitle, src.category, title, link, ts, ts > 0, src.order))
+}
+}
+}
+return items
+}
     private fun parseDate(raw: String): Long {
 if (raw.isEmpty()) return 0L
 val formats = listOf(
@@ -510,7 +603,7 @@ val req = Request.Builder()
 .build()
 val html = feedClient.newCall(req).execute().use { resp ->
 if (!resp.isSuccessful) return@withContext "HTTP error ${resp.code}"
-val bytes = resp.body?.source()?.apply { request(5L * 1024 * 1024) }?.buffer?.readByteArray() ?: return@withContext ""
+val bytes = resp.body?.bytes() ?: return@withContext ""
 decodeBytes(bytes)
 }
 val parsed = Readability4J(url, html).parse()
